@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d2a20">
+<meta name="robots" content="noindex, nofollow">
+<title>Deer Map</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="map"></div>
+<!-- Recolours the deer tiles over Topo50: the colour runs from pale orange to strong pink with the
+     tile's own opacity (which follows the selection percentile), so it reads on a light map. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="deer-on-topo" color-interpolation-filters="sRGB">
+    <feColorMatrix type="matrix" values="0 0 0 0 1  0 0 0 -0.85 0.8  0 0 0 0.55 0.15  0 0 0 1 0"/>
+  </filter>
+</svg>
+
+<header id="bar">
+  <select id="area" aria-label="Area"></select>
+  <select id="month" aria-label="Month"></select>
+  <div class="seg" role="group" aria-label="Time of day">
+    <button id="btn-day" data-period="day">Day</button>
+    <button id="btn-night" data-period="night">Dusk/dawn</button>
+  </div>
+  <button id="btn-time" aria-label="Date and time shown">Now</button>
+  <button id="btn-info" class="icon" aria-label="About this map">?</button>
+  <div id="manual" hidden>
+    <button id="btn-manual" aria-label="Change the date and time shown"></button>
+    <button id="btn-back-now">back to now</button>
+  </div>
+</header>
+
+<div id="legend">
+  <span class="sw"></span>
+  <span id="legend-text"></span>
+</div>
+
+<div id="gpsbox" hidden>
+  <div id="gps-coords"></div>
+  <div id="gps-target"></div>
+  <div id="gps-rec"></div>
+  <div id="gps-land"></div>
+  <div id="gps-walk"></div>
+  <button id="btn-share">Share my position</button>
+</div>
+<div id="toast" hidden></div>
+<div id="routebar" hidden>
+  <div id="route-text"></div>
+  <div class="row">
+    <button id="btn-route-undo">Undo</button>
+    <button id="btn-route-prof">Profile</button>
+    <button id="btn-route-save">Save</button>
+    <button id="btn-route-end">Close</button>
+  </div>
+</div>
+
+<nav id="tools">
+  <button id="btn-search" aria-label="Find a hut, track or place">⌕</button>
+  <button id="btn-gps" aria-label="Show my position">◎</button>
+  <button id="btn-mark" aria-label="Mark a waypoint here" disabled>⚑</button>
+  <button id="btn-pin" aria-label="Record a sighting at my position">👁</button>
+  <button id="btn-track" aria-label="Record or open tracks">⏺</button>
+  <button id="btn-layers" aria-label="Layers">☰</button>
+</nav>
+
+<section id="sheet" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <div id="sheet-body"></div>
+</section>
+
+<section id="layers" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Species</h2>
+  <div class="radios">
+    <label><input type="radio" name="species" value="deer" checked> Red deer</label>
+    <label><input type="radio" name="species" value="tahr"> Tahr</label>
+  </div>
+  <div class="radios" id="tahr-sex" hidden>
+    <label><input type="radio" name="tahrsex" value="nanny" checked> Nanny groups</label>
+    <label><input type="radio" name="tahrsex" value="bull"> Bulls</label>
+  </div>
+  <p id="species-note" class="note"></p>
+  <h2>Base map</h2>
+  <div class="radios">
+    <label><input type="radio" name="base" value="topo50" checked> Topo50</label>
+    <label><input type="radio" name="base" value="hillshade"> Hillshade</label>
+  </div>
+  <h2>Layers</h2>
+  <label><input type="checkbox" id="lyr-deer" checked> Deer selection</label>
+  <label><input type="checkbox" id="opt-sa" checked> Include sun and aspect</label>
+  <label class="slider">Opacity <input type="range" id="opacity" min="0.2" max="1" step="0.05" value="0.85"></label>
+  <label><input type="checkbox" id="lyr-spots" checked> Top spots (15)</label>
+  <label><input type="checkbox" id="lyr-walk"> Walk time from a road</label>
+  <div id="walk-legend" hidden></div>
+  <label><input type="checkbox" id="lyr-legal" checked> Huntable public land edge</label>
+  <label><input type="checkbox" id="lyr-blocks"> DOC hunt block edges</label>
+  <label><input type="checkbox" id="lyr-tracks" checked> Tracks, roads, huts</label>
+  <label><input type="checkbox" id="lyr-wpts" checked> My waypoints</label>
+  <label><input type="checkbox" id="lyr-pins" checked> My sightings</label>
+  <label><input type="checkbox" id="lyr-mytracks" checked> My tracks</label>
+  <label><input type="checkbox" id="opt-alerts" checked> Boundary alerts (with GPS on)</label>
+  <button class="wide" id="btn-glass-open">Glassing lookouts…</button>
+  <button class="wide" id="btn-route-open">Measure a route…</button>
+  <h2>Filter spots</h2>
+  <div class="grid2">
+    <label>Walk in from a road <select id="flt-walk">
+      <option value="0">Any</option><option value="60">Up to 1 h</option><option value="120">Up to 2 h</option>
+      <option value="180">Up to 3 h</option><option value="240">Up to 4 h</option><option value="360">Up to 6 h</option></select></label>
+    <label>Slope <select id="flt-slope">
+      <option value="0">Any</option><option value="15">Up to 15°</option><option value="25">Up to 25°</option><option value="35">Up to 35°</option></select></label>
+  </div>
+  <label><input type="checkbox" id="flt-flats"> River flats and riverbeds only</label>
+  <label><input type="checkbox" id="flt-clear"> Hide spots marked red (riverbed, or within 200 m of a road)</label>
+  <p class="note">River flats are riverbed shingle on the Topo50 map, or ground that is at least half open within 100 m
+  of water. Spots on riverbed shingle or within 200 m of a road get a red ring: DOC excludes road corridors and some
+  riverbeds from hunting, so check the block page.
+  Filters choose which spots are listed and numbered; the deer layer and its scores do not change.
+  Walk times are estimates (Tobler's hiking function) that know nothing of rivers, bluffs or scrub.</p>
+  <h2>Offline</h2>
+  <p id="offline-status">Checking…</p>
+  <button id="btn-offline" class="wide">Save this area for offline use</button>
+  <h2>My waypoints</h2>
+  <div id="wpt-list"></div>
+  <button id="btn-gpx" class="wide">Export waypoints (GPX)</button>
+  <h2>My sightings</h2>
+  <p id="pin-count" class="note"></p>
+  <div class="quick">
+    <button id="btn-pins-gpx">Export GPX</button>
+    <button id="btn-pins-csv">Export CSV</button>
+  </div>
+  <p class="note">Long-press the map to record a sighting there, or tap 👁 to record one at your GPS position.
+  Sightings and their photos stay on this phone; the exports hold everything except the photos.</p>
+</section>
+
+<section id="search" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Find a hut, track end or place</h2>
+  <input type="search" id="q" placeholder="Name, e.g. a hut or a stream" autocomplete="off" aria-label="Search by name">
+  <div id="q-results"></div>
+  <div id="focus" hidden>
+    <h3 id="focus-name"></h3>
+    <label class="slider">Radius <input type="range" id="radius" min="1" max="10" step="1" value="5"> <b id="radius-val"></b></label>
+    <p id="focus-note" class="note"></p>
+    <div id="focus-list"></div>
+    <button class="wide" id="btn-glass-focus">Find lookouts over these spots</button>
+    <button class="wide" id="btn-focus-clear">Clear the search area</button>
+  </div>
+</section>
+
+<section id="block" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <div id="block-body"></div>
+</section>
+
+<section id="profile" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Route profile</h2>
+  <div id="profile-chart"></div>
+  <table id="profile-table"></table>
+  <p class="note">The route is the straight lines between the points you tapped, over 32 m ground heights. Times come from
+  slope alone: Tobler's hiking function (on a track, and off-track at 0.6 of that speed) and Naismith's rule (5 km/h plus
+  1 hour per 600 m of climb). Neither knows about rivers, bluffs, scrub or your load. Bearings are true, not magnetic.
+  Ground truth beats the map.</p>
+</section>
+
+<section id="glass" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Glassing lookouts</h2>
+  <p class="note">Pick the spots you want to watch ("Add to glassing targets" on a spot, or "Find lookouts over these
+  spots" after a search). The app then finds open ground with a clear line of sight to them.</p>
+  <div id="glass-targets"></div>
+  <button class="wide primary" id="btn-glass-run">Find lookouts</button>
+  <p id="glass-status" class="note"></p>
+  <div id="glass-list"></div>
+  <button class="wide" id="btn-glass-clear">Clear targets and lookouts</button>
+  <p class="note">How it works: a line from your eye (1.7 m up) to 1 m above the ground at each target, over 32 m
+  ground heights, with the earth's curve included, from 300 m to 4 km away. Lookouts are open ground only, ranked by
+  how many targets they see, then distance (under 1.5 km suits binoculars, 1.5–3 km a spotting scope), then the walk
+  in. It does not know about trees or scrub between you and the target, so check the map and expect some lines to be
+  blocked on the day.</p>
+</section>
+
+<section id="share" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>My position</h2>
+  <pre id="share-text"></pre>
+  <div class="quick">
+    <a id="btn-share-sms" class="btnlink" href="#">Text message</a>
+    <button id="btn-share-copy">Copy</button>
+    <button id="btn-share-send">Share…</button>
+  </div>
+  <p class="note">"Text message" opens your messaging app with this text ready; it sends once the phone has any
+  signal. In an emergency call 111, or use your PLB.</p>
+</section>
+
+<section id="track" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Record a track</h2>
+  <p id="rec-stats"></p>
+  <div class="quick">
+    <button id="btn-rec-start">Start</button>
+    <button id="btn-rec-pause" hidden>Pause</button>
+    <button id="btn-rec-stop" hidden>Stop and save</button>
+  </div>
+  <p class="note">Recording runs while this app is open and the screen is on; the app keeps the screen awake while it
+  records. Fixes with GPS accuracy worse than 30 m are skipped. Ascent and descent come from GPS height, which is rough.</p>
+  <h2>My tracks</h2>
+  <div id="track-list"></div>
+  <label class="wide filebtn">Import GPX or KML
+    <input type="file" id="track-import" accept=".gpx,.kml,application/gpx+xml,application/vnd.google-earth.kml+xml" multiple hidden></label>
+</section>
+
+<section id="pin" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2 id="pin-title">Record a sighting</h2>
+  <p id="pin-where" class="note"></p>
+  <form id="pin-form">
+    <label>When <input type="datetime-local" id="pin-time" required></label>
+    <div class="grid2">
+      <label>Species <select id="pin-species"></select></label>
+      <label>How many <input type="number" id="pin-count-in" min="1" max="999" value="1" inputmode="numeric"></label>
+      <label>Sex / age <select id="pin-who"></select></label>
+      <label>Doing <select id="pin-doing"></select></label>
+    </div>
+    <label>Photo (optional) <input type="file" id="pin-photo" accept="image/*" capture="environment"></label>
+    <img id="pin-preview" alt="" hidden>
+    <label>Notes <textarea id="pin-notes" rows="3"></textarea></label>
+    <button class="wide primary" type="submit" id="btn-pin-save">Save sighting</button>
+    <button class="wide" type="button" id="btn-pin-delete" hidden>Delete this sighting</button>
+  </form>
+</section>
+
+<section id="time" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <h2>Date and time</h2>
+  <p id="time-status"></p>
+  <label>Show the map for <input type="datetime-local" id="time-input"></label>
+  <div class="quick">
+    <button data-quick="tomorrow6">Tomorrow 06:00</button>
+    <button data-quick="sunset">This evening (sunset)</button>
+  </div>
+  <button class="wide" id="btn-time-now">Back to now</button>
+  <h2 id="light-title">Light</h2>
+  <table id="light"></table>
+  <p id="light-note" class="note"></p>
+  <p class="note">The model has one layer for each month, in two parts: day (lying up) and dusk/dawn (feeding).
+  The date picks the month. The time picks dusk/dawn when it is within 2 hours of sunrise or sunset, or dark,
+  and day otherwise. Sunrise and sunset are for the middle of this area on that date.</p>
+</section>
+
+<section id="info" class="panel" hidden>
+  <button class="close" aria-label="Close">×</button>
+  <div id="info-body"></div>
+</section>
+
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="nztm.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
