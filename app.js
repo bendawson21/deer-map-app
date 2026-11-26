@@ -72,9 +72,9 @@ async function init() {
 async function loadArea(id, first = false) {
   localStorage.setItem("deer-area", id);
   const base = `data/${id}/`;
-  const [man, spots, sun, ov] = await Promise.all([getJSON(base + "manifest.json"), getJSON(base + "spots.json"),
-    getJSON(base + "sun.json"), getJSON(base + "overlays.geojson")]);
-  Object.assign(state, { area: id, manifest: man, spots, sun, overlays: ov, selected: null, places: [], local: {}, focus: null,
+  const [man, spots, sun, ov, model] = await Promise.all([getJSON(base + "manifest.json"), getJSON(base + "spots.json"),
+    getJSON(base + "sun.json"), getJSON(base + "overlays.geojson"), getJSON(base + "model.json")]);
+  Object.assign(state, { area: id, manifest: man, spots, sun, overlays: ov, model, selected: null, places: [], local: {}, focus: null,
     glass: { targets: [], lookouts: [], sel: null } });
   demGrid.area = null; drawGlass(); route.pts = []; if (route.on) drawRoute();
   loadWalk();  // small; needed for walk-out times on pins, waypoints and the GPS box
@@ -299,12 +299,44 @@ function tahrInfo() {
 $("opt-sa").checked = localStorage.getItem("deer-sa") !== "off";
 $("opt-sa").onchange = () => { localStorage.setItem("deer-sa", $("opt-sa").checked ? "on" : "off"); state.selected = null; refresh(); };
 
+// ---------- the deer and tahr layers are drawn on the phone
+// A worker scores each map tile from the input tiles (score-core.js follows deermap/model.py), so one set of
+// inputs serves every month, time of day, switch and species.
+const scorer = { worker: null, seq: 0, gen: 0, waiting: new Map() };
+function scoreAsk(msg) {
+  if (!scorer.worker) {
+    scorer.worker = new Worker("score-worker.js");
+    scorer.worker.onmessage = (e) => { const w = scorer.waiting.get(e.data.id); scorer.waiting.delete(e.data.id); if (w) w(e.data); };
+  }
+  return new Promise((res) => { const id = ++scorer.seq; scorer.waiting.set(id, res); scorer.worker.postMessage({ ...msg, id }); });
+}
+// what the worker needs to score the layer on show (or, with when, the red deer layer for that date and time)
+function scoreJob(when) {
+  const man = state.manifest, url = man.inputs + tileQuery();
+  if (when) return { url, spec: ScoreCore.deerSpec(state.model, when.getMonth() + 1, periodAt(when), false) };
+  if (species() === "tahr") return { url, tahr: { layer: man.tahr.layers[key()], outside: man.tahr.day_outside } };
+  return { url, spec: ScoreCore.deerSpec(state.model, state.month, state.period, sunAspect()) };
+}
+const ScoreLayer = L.GridLayer.extend({
+  createTile(coords, done) {
+    const cv = L.DomUtil.create("canvas", "leaflet-tile");
+    cv.width = cv.height = 256;
+    scoreAsk({ kind: "tile", gen: this.options.gen, z: coords.z, x: coords.x, y: coords.y, ...this.options.job }).then((r) => {
+      if (r.rgba) cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(r.rgba), 256, 256), 0, 0);
+      done(r.error ? new Error(r.error) : null, cv);
+    });
+    return cv;
+  },
+});
+
 function refresh() {
   document.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.period === state.period));
   const man = state.manifest, b = man.bounds;
   if (layers.deer) map.removeLayer(layers.deer);
-  layers.deer = L.tileLayer(man.tiles.replace("{layer}", key()) + tileQuery(), { minZoom: man.minzoom, maxNativeZoom: man.sel_maxzoom,
-    maxZoom: 17, opacity: +$("opacity").value, bounds: [[b[1], b[0]], [b[3], b[2]]], errorTileUrl: "" });
+  scorer.gen++;
+  if (scorer.worker) scorer.worker.postMessage({ kind: "gen", gen: scorer.gen });
+  layers.deer = new ScoreLayer({ minZoom: man.minzoom, minNativeZoom: ScoreCore.MINZOOM, maxNativeZoom: ScoreCore.MAXZOOM, maxZoom: 17,
+    opacity: +$("opacity").value, bounds: [[b[1], b[0]], [b[3], b[2]]], updateWhenIdle: true, keepBuffer: 1, gen: scorer.gen, job: scoreJob() });
   syncToggles();
   legend();
   drawSpots();
@@ -836,26 +868,17 @@ async function dbStore(name, mode, fn) {
 }
 async function loadPins() { state.pins = await pinStore("readonly", (s) => s.getAll()); drawPins(); }
 
-// The model's percentile under a pin, read from the deer tile for the pin's month and period. The tile's opacity
-// carries it in 24 steps of percentile^4 (LEVELS and the 230 alpha in deermap/export.py), so it is coarse low down
-// and fine near the top. The exact value can be recomputed on the PC from the position and time.
+// The model's percentile under a pin, for the pin's month and time of day: scored on the phone from the input
+// tiles, the same sums as the layer on the map (base layer, without sun and aspect).
 async function modelScore(lat, lon, when) {
   const man = state.manifest, b = man.bounds;
   const out = { area: state.area, layer: `${String(when.getMonth() + 1).padStart(2, "0")}_${periodAt(when)}`, pct: null, note: "" };
   if (lon < b[0] || lon > b[2] || lat < b[1] || lat > b[3]) return { ...out, note: "outside this area" };
-  const z = man.sel_maxzoom, n = 2 ** z;
+  const z = ScoreCore.MAXZOOM, n = 2 ** z;
   const fx = (lon + 180) / 360 * n, fy = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n;
-  const url = man.tiles.replace("{layer}", out.layer).replace("{z}", z).replace("{x}", Math.floor(fx)).replace("{y}", Math.floor(fy)) + tileQuery();
-  try {
-    const r = await fetch(url);
-    if (!r.ok) return { ...out, note: "below the top quarter, not huntable land, or this map tile is not saved" };
-    const bmp = await createImageBitmap(await r.blob()), cv = document.createElement("canvas");
-    cv.width = cv.height = 256;
-    const ctx = cv.getContext("2d");
-    ctx.drawImage(bmp, 0, 0);
-    const level = Math.round(ctx.getImageData(Math.floor((fx % 1) * 256), Math.floor((fy % 1) * 256), 1, 1).data[3] / 230 * 23);
-    return level ? { ...out, pct: Math.round((level / 23) ** 0.25 * 1000) / 10 } : { ...out, note: "below about the 40th percentile, or not huntable land" };
-  } catch { return { ...out, note: "could not read the map tile" }; }
+  const r = await scoreAsk({ kind: "point", z, x: Math.floor(fx), y: Math.floor(fy), px: Math.floor((fx % 1) * 256), py: Math.floor((fy % 1) * 256), ...scoreJob(when) });
+  if (r.error || !r.data) return { ...out, note: "not huntable land, or this part of the map is not saved" };
+  return r.code ? { ...out, pct: Math.round((r.code - 1) / 254 * 1000) / 10 } : { ...out, note: "not huntable land" };
 }
 function scoreText(p) {
   const [mm, per] = (p.layer || "").split("_"), lay = mm ? `${MONTHS[+mm - 1]} ${per === "day" ? "day" : "dusk/dawn"} layer` : "model";
@@ -1037,7 +1060,27 @@ async function saveRec() {
   const id = await trackStore("readwrite", (s) => s.put(t));
   if (t.id == null) t.id = id;
 }
+// Phone app: a background GPS watcher (with a notification) keeps points coming while the screen is off
+// or another app is in front. The web page cannot do this, so it holds the screen on instead (wakeLock).
+const BG = window.Capacitor && Capacitor.isNativePlatform && Capacitor.isNativePlatform() ? Capacitor.registerPlugin("BackgroundGeolocation") : null;
+if (BG) $("rec-note").textContent = "Recording carries on with the screen off or another app in front; a notification shows while it runs. " +
+  "If tracks come out with gaps, set this app's battery use to Unrestricted in the phone's settings.";
+async function bgGps(on) {
+  try {
+    if (on && !rec.bg) {
+      rec.bg = "starting";
+      rec.bg = await BG.addWatcher({ backgroundTitle: "Deer Map is recording a track", backgroundMessage: "Open the app to pause or stop.",
+        requestPermissions: true, stale: false, distanceFilter: REC.minStep }, (loc, err) => {
+        if (err || !loc) return;
+        onPos({ coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy, altitude: loc.altitude, heading: loc.bearing },
+          timestamp: loc.time || Date.now() });
+      });
+    }
+    if (!on && rec.bg) { const id = rec.bg; rec.bg = null; if (id !== "starting") await BG.removeWatcher({ id }); }
+  } catch (e) { rec.bg = null; console.warn("background GPS", e); }
+}
 async function wakeLock(on) {
+  if (BG) return bgGps(on);
   try {
     if (on && navigator.wakeLock && !rec.wake) { rec.wake = await navigator.wakeLock.request("screen"); rec.wake.onrelease = () => { rec.wake = null; }; }
     if (!on && rec.wake) { await rec.wake.release(); rec.wake = null; }
@@ -1395,6 +1438,16 @@ $("btn-offline").onclick = async () => {
 function registerSW() {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch((e) => console.warn("SW", e));
 }
+// Phone app: tiles and data reach the page through the service worker (see sw.js), so it must be in
+// charge before anything loads.
+async function swInCharge() {
+  if (!self.DEER_REMOTE || !("serviceWorker" in navigator) || navigator.serviceWorker.controller) return;
+  await navigator.serviceWorker.register("sw.js");
+  await new Promise((res) => {
+    navigator.serviceWorker.addEventListener("controllerchange", res, { once: true });
+    if (navigator.serviceWorker.controller) res();
+  });
+}
 
 drawWpts();
-init().catch((e) => { document.body.insertAdjacentHTML("beforeend", `<p style="position:absolute;top:80px;left:10px;z-index:2000;background:#a00;padding:8px">Load failed: ${e.message}</p>`); });
+swInCharge().then(init).catch((e) => { document.body.insertAdjacentHTML("beforeend", `<p style="position:absolute;top:80px;left:10px;z-index:2000;background:#a00;padding:8px">Load failed: ${e.message}</p>`); });
