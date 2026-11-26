@@ -8,7 +8,7 @@ importScripts("sw-config.js");
 // They are cached under the app's own addresses, so the page never knows the difference.
 const REMOTE = self.DEER_REMOTE || "";
 const remote = (url) => REMOTE ? REMOTE + url.href.slice(self.registration.scope.length) : url.href;
-const SHELL = "deer-shell-v7";
+const SHELL = "deer-shell-v9";
 const DATA = "deer-data-v1";
 function tileCache(url) {
   const m = url.pathname.match(/\/tiles\/([^/]+)\//);

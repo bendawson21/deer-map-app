@@ -15,7 +15,10 @@ async function dropOldBuilds() {
 }
 const $ = (id) => document.getElementById(id);
 
+// One map shows every built area. The "active" area is the one under the middle of the map: its ranked spots,
+// search list, block pages, walk times and heights are the ones loaded (state.area, state.manifest, ...).
 const state = {
+  areas: [], all: {},  // every area: [{id, title, bounds}], and {id: {man, ov}} (manifest, overlays)
   area: null, manifest: null, spots: {}, sun: [], overlays: null,
   month: new Date().getMonth() + 1, period: "day", selected: null,
   species: localStorage.getItem("deer-species") || "deer", tahrSex: localStorage.getItem("deer-tahr-sex") || "nanny",
@@ -52,74 +55,115 @@ document.querySelectorAll(".panel .close").forEach((b) => b.onclick = () => show
 
 // ---------- areas, month, period
 async function init() {
-  const areas = await getJSON("data/areas.json");
+  let areas = await getJSON("data/areas.json");
+  await Promise.all(areas.map(async (a) => {  // an area that cannot be read (offline and never saved) is left out
+    try {
+      const [man, ov] = await Promise.all([getJSON(`data/${a.id}/manifest.json`), getJSON(`data/${a.id}/overlays.geojson`)]);
+      state.all[a.id] = { man, ov };
+    } catch { /* left out */ }
+  }));
+  state.overview = await getJSON("data/overview.json").catch(() => null);  // zoomed-out Topo50 of the whole island
+  areas = areas.filter((a) => state.all[a.id]);
+  if (!areas.length) throw new Error("no map data could be read");
+  state.areas = areas;
   $("area").innerHTML = areas.map((a) => `<option value="${a.id}">${a.title}</option>`).join("");
   $("month").innerHTML = MONTHS.map((m, i) => `<option value="${i + 1}">${m}${MONTH_NOTE[i + 1] ? " – " + MONTH_NOTE[i + 1] : ""}</option>`).join("");
   $("month").value = state.month;
   const saved = localStorage.getItem("deer-area");
   $("area").value = areas.some((a) => a.id === saved) ? saved : areas[0].id;
-  $("area").onchange = () => loadArea($("area").value);
+  $("area").onchange = () => loadArea($("area").value, "jump");
   // picking a month or a period by hand is a manual time: the 15th of that month, at midday or at sunrise
   $("month").onchange = () => { const t = new Date(currentTime()); t.setDate(15); t.setMonth(+$("month").value - 1); setManual(t); };
   document.querySelectorAll(".seg button").forEach((b) => b.onclick = () => {
     const t = currentTime(), s = sunOn(t);
     setManual(atMins(t, Math.round(b.dataset.period === "day" ? (s.rise + s.set) / 2 : s.rise)));
   });
-  await loadArea($("area").value, true);
+  // come back to where the map was last time
+  let view = null;
+  try { view = JSON.parse(localStorage.getItem("deer-view")); } catch { /* none */ }
+  const at = view && areaAt(view.lat, view.lng);
+  if (at) { $("area").value = at.id; map.setView([view.lat, view.lng], view.z); }
+  await loadArea($("area").value, at ? "auto" : "first");
+  map.on("moveend", () => {
+    const c = map.getCenter();
+    localStorage.setItem("deer-view", JSON.stringify({ lat: +c.lat.toFixed(5), lng: +c.lng.toFixed(5), z: map.getZoom() }));
+    const a = areaAt(c.lat, c.lng);
+    if (a && a.id !== state.area && !loadArea.busy) loadArea(a.id, "auto");
+  });
   registerSW();
 }
+const inBounds = (b, lat, lng) => lng >= b[0] && lng <= b[2] && lat >= b[1] && lat <= b[3];
+const areaAt = (lat, lng) => state.areas.find((a) => inBounds(a.bounds, lat, lng));
+const tileQueryOf = (man) => `?v=${man.build || 0}`;
+const boundsOf = (man) => [[man.bounds[1], man.bounds[0]], [man.bounds[3], man.bounds[2]]];
 
-async function loadArea(id, first = false) {
+// how: "first" (app start), "jump" (picked from the list: the map goes there) or "auto" (the map was moved into it)
+async function loadArea(id, how = "jump") {
+  loadArea.busy = true;
+  try { await loadAreaNow(id, how); } finally { loadArea.busy = false; }
+}
+async function loadAreaNow(id, how) {
   localStorage.setItem("deer-area", id);
-  const base = `data/${id}/`;
-  const [man, spots, sun, ov, model] = await Promise.all([getJSON(base + "manifest.json"), getJSON(base + "spots.json"),
-    getJSON(base + "sun.json"), getJSON(base + "overlays.geojson"), getJSON(base + "model.json")]);
+  $("area").value = id;
+  const base = `data/${id}/`, { man, ov } = state.all[id];
+  const [spots, sun, model] = await Promise.all([getJSON(base + "spots.json"), getJSON(base + "sun.json"), getJSON(base + "model.json")]);
   Object.assign(state, { area: id, manifest: man, spots, sun, overlays: ov, model, selected: null, places: [], local: {}, focus: null,
     glass: { targets: [], lookouts: [], sel: null } });
-  demGrid.area = null; drawGlass(); route.pts = []; if (route.on) drawRoute();
+  demGrid.area = null; drawGlass();
+  if (how !== "auto") { route.pts = []; if (route.on) drawRoute(); }
   loadWalk();  // small; needed for walk-out times on pins, waypoints and the GPS box
   state.blocks = null;
   getJSON(base + "blocks.json").then((d) => { if (state.area === id) state.blocks = d; }).catch(() => {});
   getJSON(base + "places.json").then((p) => { if (state.area === id) state.places = p; }).catch(() => {});
   $("q").value = ""; $("q-results").innerHTML = ""; updateFocus();
   const b = man.bounds;
-  map.setMaxBounds(L.latLngBounds([b[1] - 0.05, b[0] - 0.07], [b[3] + 0.05, b[2] + 0.07]));
-  if (first || !state.me) map.fitBounds([[b[1], b[0]], [b[3], b[2]]]);
-  map.setMinZoom(man.minzoom);
-  setBase();
+  if (how === "first" || (how === "jump" && !inBounds(b, map.getCenter().lat, map.getCenter().lng))) map.fitBounds(boundsOf(man));
   syncSpecies();
-  if (layers.walk) map.removeLayer(layers.walk);
-  layers.walk = null; walkGrid.area = null; $("lyr-walk").disabled = !(man.walk && man.walk.tiles);
-  if (man.walk && man.walk.tiles) {
-    layers.walk = L.tileLayer(man.tiles.replace("{layer}", "walk") + tileQuery(), { minZoom: man.minzoom, maxNativeZoom: man.sel_maxzoom,
-      maxZoom: 17, opacity: 0.55, bounds: [[b[1], b[0]], [b[3], b[2]]], errorTileUrl: "" });
-    const bands = man.walk.bands_min.map((m) => m / 60), lab = (i) => i === 0 ? `under ${bands[0]} h` : i === bands.length ? `over ${bands[i - 1]} h` : `${bands[i - 1]}–${bands[i]} h`;
-    $("walk-legend").innerHTML = man.walk.colours.map((c, i) => `<span><i style="background:${c}"></i>${lab(i)}</span>`).join("");
+  walkGrid.area = null;
+  if (!layers.base) {  // the map layers cover every area, so they are built once
+    const o = state.overview, all = L.latLngBounds(state.areas.flatMap((a) => boundsOf(state.all[a.id].man)));
+    map.setMaxBounds(o ? L.latLngBounds([o.bounds[1], o.bounds[0]], [o.bounds[3], o.bounds[2]]).pad(0.05) : all.pad(0.25));
+    map.setMinZoom(o ? 7 : 8);
+    setBase();
+    const withWalk = state.areas.map((a) => state.all[a.id].man).filter((m) => m.walk && m.walk.tiles);
+    $("lyr-walk").disabled = !withWalk.length;
+    if (withWalk.length) {
+      layers.walk = L.layerGroup(withWalk.map((m) => L.tileLayer(m.tiles.replace("{layer}", "walk") + tileQueryOf(m), { minZoom: 8, minNativeZoom: m.minzoom,
+        maxNativeZoom: m.sel_maxzoom, maxZoom: 17, opacity: 0.55, bounds: boundsOf(m), errorTileUrl: "" })));
+      const w = withWalk[0].walk, bands = w.bands_min.map((m) => m / 60), lab = (i) => i === 0 ? `under ${bands[0]} h` : i === bands.length ? `over ${bands[i - 1]} h` : `${bands[i - 1]}–${bands[i]} h`;
+      $("walk-legend").innerHTML = w.colours.map((c, i) => `<span><i style="background:${c}"></i>${lab(i)}</span>`).join("");
+    }
+    buildOverlays();
   }
-  buildOverlays();
   applyTime(true);
   if (navigator.onLine) dropOldBuilds();  // the manifest came from the server, so older builds' tiles are stale
   updateOfflineStatus();
 }
 
 // Base map: Topo50 (downloaded LINZ tiles) when the area has it, else the LiDAR hillshade.
+const anyTopo = () => state.areas.some((a) => state.all[a.id].man.topo50);
 function baseKind() {
   const want = localStorage.getItem("deer-base") || "topo50";
-  return want === "topo50" && state.manifest.topo50 ? "topo50" : "hillshade";
+  return want === "topo50" && anyTopo() ? "topo50" : "hillshade";
 }
 function setBase() {
-  const man = state.manifest, b = man.bounds, kind = baseKind(), t = man.topo50;
-  const common = "Land, tracks, huts: DOC CC BY 4.0 · Model: Rempfler et al. 2025";
+  const kind = baseKind(), common = "Land, tracks, huts: DOC CC BY 4.0 · Model: Rempfler et al. 2025";
   if (layers.base) map.removeLayer(layers.base);
-  layers.base = kind === "topo50"
-    ? L.tileLayer(t.tiles, { minZoom: man.minzoom, maxNativeZoom: t.maxzoom, maxZoom: 17, bounds: [[b[1], b[0]], [b[3], b[2]]],
-        attribution: `${t.attribution} · ${common}` })
-    : L.tileLayer(man.tiles.replace("{layer}", "hillshade") + tileQuery(), { minZoom: man.minzoom, maxNativeZoom: man.maxzoom, maxZoom: 17,
-        bounds: [[b[1], b[0]], [b[3], b[2]]], attribution: `Terrain: LINZ LiDAR CC BY 4.0 · ${common}` });
-  layers.base.addTo(map).bringToBack();
+  // one tile layer an area; an area without Topo50 shows its hillshade
+  const o = kind === "topo50" && state.overview;
+  layers.base = L.layerGroup((o ? [L.tileLayer(o.tiles, { minZoom: 7, minNativeZoom: o.minzoom, maxNativeZoom: o.maxzoom, maxZoom: 17,
+    bounds: [[o.bounds[1], o.bounds[0]], [o.bounds[3], o.bounds[2]]], attribution: o.attribution })] : []).concat(state.areas.map((a) => {
+    const man = state.all[a.id].man, t = man.topo50;
+    return kind === "topo50" && t
+      ? L.tileLayer(t.tiles, { minZoom: 8, minNativeZoom: man.minzoom, maxNativeZoom: t.maxzoom, maxZoom: 17, bounds: boundsOf(man), attribution: `${t.attribution} · ${common}` })
+      : L.tileLayer(man.tiles.replace("{layer}", "hillshade") + tileQueryOf(man), { minZoom: 8, minNativeZoom: man.minzoom, maxNativeZoom: man.maxzoom, maxZoom: 17,
+          bounds: boundsOf(man), attribution: `Terrain: LINZ LiDAR CC BY 4.0 · ${common}` });
+  })));
+  layers.base.addTo(map);
+  layers.base.getLayers().reverse().forEach((l) => l.bringToBack());  // the island overview ends up underneath
   document.body.dataset.base = kind;
   document.querySelectorAll("input[name=base]").forEach((r) => {
-    r.checked = r.value === kind; r.disabled = r.value === "topo50" && !t; });
+    r.checked = r.value === kind; r.disabled = r.value === "topo50" && !anyTopo(); });
   blendDeer();
 }
 // Over Topo50 the deer layer is multiplied into the map so contours, names and grid stay readable.
@@ -135,7 +179,7 @@ document.querySelectorAll("input[name=base]").forEach((r) => r.onchange = () => 
 
 function buildOverlays() {
   for (const k of ["legal", "blocks", "tracks"]) if (layers[k]) map.removeLayer(layers[k]);
-  const f = state.overlays.features, topo = baseKind() === "topo50";  // darker lines over the light map
+  const f = state.areas.flatMap((a) => state.all[a.id].ov.features), topo = baseKind() === "topo50";  // darker lines over the light map
   layers.legal = L.geoJSON({ type: "FeatureCollection", features: f.filter((x) => x.properties.kind === "huntable") },
     { style: { color: topo ? "#0a8f2e" : "#7dff7d", weight: 2, fill: false, opacity: 0.9 }, interactive: false });
   layers.blocks = L.geoJSON({ type: "FeatureCollection", features: f.filter((x) => x.properties.kind === "block") }, {
@@ -243,7 +287,9 @@ document.querySelectorAll("[data-quick]").forEach((b) => b.onclick = () => {
 function sunAspect() { return $("opt-sa").checked && !!state.manifest && state.manifest.layers.includes("01_day_sa"); }
 // Species: red deer (monthly layers and ranked spots) or tahr (habitat types by season and sex; no ranked spots).
 const SEASON_OF = [null, "summer", "summer", "autumn", "autumn", "autumn", "winter", "winter", "winter", "spring", "spring", "spring", "summer"];
-const hasTahr = () => !!(state.manifest && state.manifest.tahr && state.manifest.tahr.tiles);
+// tahr facts for the active area, or, where it has none, for the first area that has
+const tahrMan = () => (state.manifest && state.manifest.tahr) || state.areas.map((a) => state.all[a.id].man.tahr).find(Boolean) || null;
+const hasTahr = () => !!tahrMan();
 const species = () => state.species === "tahr" && hasTahr() ? "tahr" : "deer";
 function key() {
   if (species() === "tahr") return `tahr_${SEASON_OF[state.month]}_${state.period}_${state.tahrSex}`;
@@ -251,16 +297,17 @@ function key() {
 }
 function layerLabel() {
   if (species() === "tahr") return `tahr ${state.tahrSex === "nanny" ? "nanny groups" : "bulls"}, ${SEASON_OF[state.month]} ${state.period === "day" ? "day" : "dusk/dawn"}` +
-    (state.manifest.tahr.feral_range === false ? " · outside the feral range" : "");
+    (tahrMan().feral_range === false ? " · outside the feral range" : "");
   return `${state.period === "day" ? "day: lying up" : "dusk/dawn: feeding"}${sunAspect() ? " + sun, aspect" : ""}`;
 }
 function syncSpecies() {
-  const t = species() === "tahr", m = state.manifest.tahr;
+  const t = species() === "tahr", m = tahrMan();
   document.querySelectorAll("input[name=species]").forEach((r) => { r.checked = r.value === species(); r.disabled = r.value === "tahr" && !hasTahr(); });
   document.querySelectorAll("input[name=tahrsex]").forEach((r) => { r.checked = r.value === state.tahrSex; });
   $("tahr-sex").hidden = !t;
   $("opt-sa").disabled = t;
-  $("species-note").textContent = !hasTahr() ? "No tahr layer for this area: DOC maps no tahr range here."
+  $("species-note").textContent = !hasTahr() ? "No tahr layer: DOC maps no tahr range in the built areas."
+    : t && !state.manifest.tahr ? "No tahr layer in this part of the map: DOC maps no tahr range here."
     : !t ? "" : (m.feral_range === false ? "This area is outside the tahr feral range. DOC's policy here is zero tahr: shoot any you see and report them. " : "") +
       "Tahr shows habitat types, weighted by how strongly tahr chose them in one Rangitata study. It has no ranked spots. Evidence: medium. See ? for sources.";
 }
@@ -269,7 +316,7 @@ document.querySelectorAll("input[name=species]").forEach((r) => r.onchange = () 
 document.querySelectorAll("input[name=tahrsex]").forEach((r) => r.onchange = () => {
   state.tahrSex = r.value; localStorage.setItem("deer-tahr-sex", r.value); refresh(); });
 function tahrInfo() {
-  const m = state.manifest.tahr, L = m.layers[key()], w = L.weights, sh = m.class_share_of_huntable_range;
+  const m = tahrMan(), L = m.layers[key()], w = L.weights, sh = m.class_share_of_huntable_range;
   const rows = Object.keys(w).map((k) => `<tr><td>${k}${L.few_sightings.includes(k) ? " *" : ""}</td><td>${w[k]}× · ${Math.round((sh[k] || 0) * 100)}% of the ground</td></tr>`).join("");
   return `<h3>Tahr: what this layer shows</h3>
     <p><b>Evidence: medium.</b> Stronger colour = a habitat type tahr chose more often than its share of the ground, in one study at Carneys Creek
@@ -312,10 +359,13 @@ function scoreAsk(msg) {
 }
 // what the worker needs to score the layer on show (or, with when, the red deer layer for that date and time)
 function scoreJob(when) {
-  const man = state.manifest, url = man.inputs + tileQuery();
-  if (when) return { url, spec: ScoreCore.deerSpec(state.model, when.getMonth() + 1, periodAt(when), false) };
-  if (species() === "tahr") return { url, tahr: { layer: man.tahr.layers[key()], outside: man.tahr.day_outside } };
-  return { url, spec: ScoreCore.deerSpec(state.model, state.month, state.period, sunAspect()) };
+  const tahr = !when && species() === "tahr";
+  // every area's input tiles; the worker joins them where areas meet
+  const regions = state.areas.map((a) => state.all[a.id].man).filter((m) => m.inputs && (!tahr || (m.tahr && m.tahr.layers[key()]))).map((m) => ({
+    url: m.inputs + tileQueryOf(m), bounds: m.bounds, tahr: tahr ? { layer: m.tahr.layers[key()], outside: m.tahr.day_outside } : null }));
+  if (when) return { regions, spec: ScoreCore.deerSpec(state.model, when.getMonth() + 1, periodAt(when), false) };
+  if (tahr) return { regions, tahr: true };
+  return { regions, spec: ScoreCore.deerSpec(state.model, state.month, state.period, sunAspect()) };
 }
 const ScoreLayer = L.GridLayer.extend({
   createTile(coords, done) {
@@ -331,12 +381,14 @@ const ScoreLayer = L.GridLayer.extend({
 
 function refresh() {
   document.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.period === state.period));
-  const man = state.manifest, b = man.bounds;
-  if (layers.deer) map.removeLayer(layers.deer);
-  scorer.gen++;
-  if (scorer.worker) scorer.worker.postMessage({ kind: "gen", gen: scorer.gen });
-  layers.deer = new ScoreLayer({ minZoom: man.minzoom, minNativeZoom: ScoreCore.MINZOOM, maxNativeZoom: ScoreCore.MAXZOOM, maxZoom: 17,
-    opacity: +$("opacity").value, bounds: [[b[1], b[0]], [b[3], b[2]]], updateWhenIdle: true, keepBuffer: 1, gen: scorer.gen, job: scoreJob() });
+  const man = state.manifest, sig = `${species()}:${key()}`;
+  if (sig !== scorer.sig) {  // the layer covers every area, so moving into another area leaves it alone
+    if (layers.deer) map.removeLayer(layers.deer);
+    scorer.gen++; scorer.sig = sig;
+    if (scorer.worker) scorer.worker.postMessage({ kind: "gen", gen: scorer.gen });
+    layers.deer = new ScoreLayer({ minZoom: 8, minNativeZoom: ScoreCore.MINZOOM, maxNativeZoom: ScoreCore.MAXZOOM, maxZoom: 17,
+      opacity: +$("opacity").value, updateWhenIdle: true, keepBuffer: 1, gen: scorer.gen, job: scoreJob() });
+  }
   syncToggles();
   legend();
   drawSpots();
@@ -871,9 +923,9 @@ async function loadPins() { state.pins = await pinStore("readonly", (s) => s.get
 // The model's percentile under a pin, for the pin's month and time of day: scored on the phone from the input
 // tiles, the same sums as the layer on the map (base layer, without sun and aspect).
 async function modelScore(lat, lon, when) {
-  const man = state.manifest, b = man.bounds;
-  const out = { area: state.area, layer: `${String(when.getMonth() + 1).padStart(2, "0")}_${periodAt(when)}`, pct: null, note: "" };
-  if (lon < b[0] || lon > b[2] || lat < b[1] || lat > b[3]) return { ...out, note: "outside this area" };
+  const at = areaAt(lat, lon);
+  const out = { area: at ? at.id : state.area, layer: `${String(when.getMonth() + 1).padStart(2, "0")}_${periodAt(when)}`, pct: null, note: "" };
+  if (!at) return { ...out, note: "outside the built areas" };
   const z = ScoreCore.MAXZOOM, n = 2 ** z;
   const fx = (lon + 180) / 360 * n, fy = (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2 * n;
   const r = await scoreAsk({ kind: "point", z, x: Math.floor(fx), y: Math.floor(fy), px: Math.floor((fx % 1) * 256), py: Math.floor((fy % 1) * 256), ...scoreJob(when) });
